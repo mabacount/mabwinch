@@ -73,15 +73,58 @@ def json_to_tree(json_string: str) -> Node:
         
     return root_node
 
-def _build_fs_from_node(root_node: Node, target_path: str):
+def _build_fs_from_node(root_node: Node, target_path: str, format_manager: Any = None):
+    """
+    Build a directory tree on disk from a Node structure under target_path.
+
+    If a format_manager is provided and it has default content paths for
+    file extensions, those files will be copied as the initial content.
+    """
     for child in root_node.children:
         child_path = os.path.join(target_path, child.name)
         if child.node_type == 'folder':
             os.makedirs(child_path, exist_ok=True)
-            _build_fs_from_node(child, child_path)
+            _build_fs_from_node(child, child_path, format_manager)
         elif child.node_type == 'file':
-            with open(child_path, 'w') as f:
+            try:
+                os.makedirs(os.path.dirname(child_path), exist_ok=True)
+            except Exception:
+                # parent may be root
                 pass
+            try:
+                # Attempt to source default content from format_manager if available
+                used_default = False
+                if format_manager is not None:
+                    try:
+                        _, ext = os.path.splitext(child.name)
+                        fmt = format_manager.get_format_settings(ext)
+                        if fmt:
+                            default_path = fmt.get('default_content_path')
+                            if default_path and os.path.exists(default_path):
+                                shutil.copy2(default_path, child_path)
+                                used_default = True
+                            else:
+                                # option: write provided inline default content
+                                inline = fmt.get('default_content') if fmt else None
+                                if inline:
+                                    with open(child_path, 'w', encoding='utf-8') as f:
+                                        f.write(inline)
+                                        used_default = True
+                    except Exception:
+                        # ignore format manager issues here and create empty file
+                        used_default = False
+
+                if not used_default:
+                    # create empty file
+                    with open(child_path, 'w', encoding='utf-8') as f:
+                        pass
+            except Exception:
+                # best-effort: ignore failures creating temporary desired state
+                try:
+                    with open(child_path, 'w', encoding='utf-8') as f:
+                        pass
+                except Exception:
+                    pass
 
 def _recursive_apply_changes(dcmp: filecmp.dircmp):
     """

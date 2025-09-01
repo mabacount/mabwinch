@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QTreeView, QWidget, QVBoxLayout, QHBoxLayout, QFi
                                QInputDialog, QListWidgetItem, QSplitter)
 from qfluentwidgets import (PushButton, FluentIcon, TextEdit, PrimaryPushButton, SubtitleLabel,
                             SettingCardGroup, PushSettingCard, Dialog, LineEdit)
+from qfluentwidgets import MessageDialog
 # تغییر: وارد کردن Splitter از qfluentwidgets حذف شد
 from data_model import Node
 from file_operations import tree_from_path, tree_to_json, json_to_tree, apply_json_to_fs
@@ -295,12 +296,42 @@ class HybridOutlineEditor(QTreeView):
         tree_model = cast(Any, model)
 
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            if not current_index.isValid():
-                if hasattr(tree_model, 'create_sibling_node'):
-                    tree_model.create_sibling_node(current_index)
-            elif modifiers == Qt.KeyboardModifier.ShiftModifier:
-                if hasattr(tree_model, 'create_child_node'):
-                    tree_model.create_child_node(current_index)
+            # Shift+Enter: folderize file or add child to folder, then start editing the child
+            if modifiers == Qt.KeyboardModifier.ShiftModifier and current_index.isValid():
+                try:
+                    node = current_index.internalPointer()
+                    parent_index = self.model().parent(current_index)
+                    row = current_index.row()
+                    was_file = getattr(node, 'node_type', '') == 'file'
+                    if hasattr(tree_model, 'create_child_node'):
+                        tree_model.create_child_node(current_index)
+
+                        # if we folderized a file, the new folder should occupy the same row
+                        if was_file:
+                            new_folder_index = self.model().index(row, 0, parent_index)
+                            child_index = self.model().index(0, 0, new_folder_index)
+                            if child_index.isValid():
+                                self.setCurrentIndex(child_index)
+                                self.edit(child_index)
+                        else:
+                            # added a child to a folder; edit the new last child
+                            child_row = self.model().rowCount(current_index) - 1
+                            if child_row >= 0:
+                                new_child_index = self.model().index(child_row, 0, current_index)
+                                if new_child_index.isValid():
+                                    self.setCurrentIndex(new_child_index)
+                                    self.edit(new_child_index)
+                except Exception:
+                    pass
+                event.accept()
+                return
+
+            # Enter without modifiers: start inline edit if an item is selected, otherwise create sibling
+            if current_index.isValid():
+                try:
+                    self.edit(current_index)
+                except Exception:
+                    pass
             else:
                 if hasattr(tree_model, 'create_sibling_node'):
                     tree_model.create_sibling_node(current_index)
@@ -341,38 +372,38 @@ class EditorView(QWidget):
         self.setObjectName("editor_view")
         self.format_manager = format_manager
 
-        # --- Toolbar ---
+        # Toolbar
         self.toolbar = QWidget(self)
         self.toolbar_layout = QHBoxLayout(self.toolbar)
         self.analyze_button = PushButton(FluentIcon.FOLDER, "Analyze Path")
         self.get_json_button = PushButton(FluentIcon.CODE, "Get JSON from Current Tree")
         self.toolbar_layout.addWidget(self.analyze_button)
         self.toolbar_layout.addWidget(self.get_json_button)
-        self.toolbar_layout.addStretch(1)
 
-        # --- Tree View ---
+        # Tree container
         self.tree_view_container = QWidget(self)
         tree_layout = QVBoxLayout(self.tree_view_container)
         tree_layout.setContentsMargins(0, 0, 0, 0)
         tree_layout.addWidget(self.toolbar)
 
+        # Model + view
         self.root_node = create_sample_data()
         self.model = TreeModel(self.root_node, self.format_manager)
         self.tree_view = HybridOutlineEditor(self)
         self.tree_view.setModel(self.model)
         tree_layout.addWidget(self.tree_view)
 
-        # --- JSON Panel ---
+        # JSON panel
         self.json_panel = QWidget(self)
         self.json_layout = QVBoxLayout(self.json_panel)
         self.json_input = TextEdit()
         self.json_input.setPlaceholderText("Paste JSON from AI here...")
-        self.apply_json_button = PrimaryPushButton("Apply JSON to Target Path")
+        self.apply_json_button = PrimaryPushButton(None, "Apply JSON to Target Path")
         self.json_layout.addWidget(SubtitleLabel("JSON I/O"))
         self.json_layout.addWidget(self.json_input)
         self.json_layout.addWidget(self.apply_json_button)
 
-        # --- Splitter ---
+        # Splitter
         self.splitter = QSplitter(self)
         self.splitter.addWidget(self.tree_view_container)
         self.splitter.addWidget(self.json_panel)
@@ -381,13 +412,13 @@ class EditorView(QWidget):
         except Exception:
             pass
 
-        # --- Main Layout ---
+        # Main layout
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(10, 10, 10, 10)
         main_layout.addWidget(self.splitter)
         self.setLayout(main_layout)
 
-        # --- Connections ---
+        # Connections
         self.analyze_button.clicked.connect(self.on_analyze_path)
         self.get_json_button.clicked.connect(self.on_get_json)
         self.apply_json_button.clicked.connect(self.on_apply_json)
@@ -396,11 +427,11 @@ class EditorView(QWidget):
         path = QFileDialog.getExistingDirectory(self, "Select Directory to Analyze")
         if path:
             self.load_path(path)
-            
+
     def load_path(self, path: str):
         new_root_node = tree_from_path(path)
         self.load_root_node(new_root_node)
-        
+
     def load_root_node(self, root_node: Node):
         """Replace the current root node and update the model/view."""
         self.root_node = root_node
@@ -420,11 +451,40 @@ class EditorView(QWidget):
         target_dir = QFileDialog.getExistingDirectory(self, "Select Target Directory to Apply Changes")
         if not target_dir:
             return
-        
+
+        # 1) Run a dry-run to show planned actions
         try:
-            apply_json_to_fs(json_string, target_dir)
-            show_error_dialog("Success", f"Changes applied successfully to:\n{target_dir}", self)
-            # Optionally, reload the view from the modified path
+            dry_report = apply_json_to_fs(json_string, target_dir, dry_run=True, backup=False)
+        except Exception as e:
+            show_error_dialog("Error Planning Changes", f"Failed to prepare plan:\n{e}", self)
+            return
+
+        planned = dry_report.get('planned', [])
+        if not planned:
+            dlg = MessageDialog("No changes planned", "The JSON describes no changes for the target directory.", self)
+            dlg.exec()
+            return
+
+        # Build a readable summary (limit to first 50 items)
+        lines = []
+        for i, act in enumerate(planned[:50]):
+            lines.append(f"{i+1}. {act.get('action')} {act.get('rel') or act.get('path')}")
+        if len(planned) > 50:
+            lines.append(f"... and {len(planned)-50} more actions")
+
+        summary = "Planned actions:\n" + "\n".join(lines)
+
+        confirm = MessageDialog("Confirm Apply", summary + "\n\nProceed to apply these changes?", self)
+        if not confirm.exec():
+            return
+
+        # 2) Perform the actual apply with backup enabled
+        try:
+            report = apply_json_to_fs(json_string, target_dir, dry_run=False, backup=True)
+            if report.get('errors'):
+                show_error_dialog("Partial success", "Changes applied with errors. Check logs.", self)
+            else:
+                show_error_dialog("Success", f"Changes applied successfully to:\n{target_dir}", self)
             self.load_path(target_dir)
         except Exception as e:
             show_error_dialog("Error Applying Changes", str(e), self)
@@ -527,15 +587,92 @@ class TemplatesView(QWidget):
             else:
                 show_error_dialog("Invalid Name", "Template name cannot be empty.", self)
 
-# --- نمای مدیریت فرمت‌ها ---
+# --- Formats management view ---
 class FormatsView(QWidget):
+    """Simple formats editor.
+
+    Allows adding/updating an extension -> {color, default_content_path} mapping.
+    """
     def __init__(self, format_manager: FormatManager, parent=None):
         super().__init__(parent)
         self.setObjectName("formats_view")
-        self.label = SubtitleLabel("Formats View (Implementation Pending)", self)
-        # Use AlignmentFlag and cast to ensure type compatibility
-        # Set center alignment in a way compatible with different PySide6 versions
-    # Alignment setting omitted for compatibility across PySide6 versions
+        self.manager = format_manager
+
+        # Widgets
+        self.list = QListWidget(self)
+        self.ext_input = LineEdit()
+        self.ext_input.setPlaceholderText("Extension (e.g. .py)")
+        self.color_input = LineEdit()
+        self.color_input.setPlaceholderText("Color (hex) e.g. #ff0000")
+        self.path_input = LineEdit()
+        self.path_input.setPlaceholderText("Default content file path (optional)")
+
+        self.add_button = PushButton(None, "Add/Update")
+        self.delete_button = PushButton(None, "Delete")
+        # extra UX: color picker and browse for default content
+        self.color_button = PushButton(None, "Pick Color")
+        self.browse_button = PushButton(None, "Browse...")
+        self.color_button.setToolTip("Choose a default color for this extension")
+        self.browse_button.setToolTip("Browse for a default content file to use when creating files of this type")
+
+        # Layout
+        btn_row = QHBoxLayout()
+        btn_row.addWidget(self.add_button)
+        btn_row.addWidget(self.delete_button)
+        btn_row.addWidget(self.color_button)
+        btn_row.addWidget(self.browse_button)
+
         layout = QVBoxLayout(self)
-        layout.addWidget(self.label)
+        layout.addLayout(btn_row)
+        layout.addWidget(self.list)
+        layout.addWidget(self.ext_input)
+        layout.addWidget(self.color_input)
+        layout.addWidget(self.path_input)
+
+        # Connections
+        self.add_button.clicked.connect(self.on_add)
+        self.delete_button.clicked.connect(self.on_delete)
+        self.color_button.clicked.connect(self.on_pick_color)
+        self.browse_button.clicked.connect(self.on_browse_default)
+
+        # Initial population
+        self.refresh()
+
+    def refresh(self) -> None:
+        self.list.clear()
+        if not self.manager or not hasattr(self.manager, 'formats'):
+            return
+        for k in sorted(self.manager.formats.keys()):
+            self.list.addItem(k)
+
+    def on_add(self) -> None:
+        ext = self.ext_input.text().strip()
+        color = self.color_input.text().strip() or None
+        path = self.path_input.text().strip() or None
+        if not ext:
+            show_error_dialog("Error", "Extension is required.", self)
+            return
+        self.manager.set_format_setting(ext, color, path)
+        self.refresh()
+
+    def on_pick_color(self) -> None:
+        from PySide6.QtWidgets import QColorDialog
+        col = QColorDialog.getColor(parent=self)
+        if col.isValid():
+            self.color_input.setText(col.name())
+
+    def on_browse_default(self) -> None:
+        fname, _ = QFileDialog.getOpenFileName(self, "Select default content file")
+        if fname:
+            self.path_input.setText(fname)
+
+    def on_delete(self) -> None:
+        item = self.list.currentItem()
+        if not item:
+            return
+        ext = item.text()
+        if ext in self.manager.formats:
+            del self.manager.formats[ext]
+            self.manager._save_formats()
+            self.refresh()
 
