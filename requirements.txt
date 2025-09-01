@@ -1,0 +1,5 @@
+PySide6
+pyqt-fluent-widgets
+darkdetect
+arabic_reshaper
+python-bidi
